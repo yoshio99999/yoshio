@@ -1,0 +1,46 @@
+name: 台股權證盤後日報 (17:30 / 22:00)
+
+on:
+  schedule:
+    # 台灣時間 (UTC+8) 週一至週五 17:30 與 22:00
+    - cron: "30 9 * * 1-5"
+    - cron: "0 14 * * 1-5"
+  workflow_dispatch:
+
+jobs:
+  run-warrant-report:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Restore historical price/volume cache
+        uses: actions/cache@v4
+        with:
+          path: reports/cache
+          key: warrant-history-${{ github.run_id }}
+          restore-keys: |
+            warrant-history-
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Run warrant daily report & send email
+        env:
+          GMAIL_USER: ${{ secrets.GMAIL_USER }}
+          GMAIL_APP_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}
+          EMAIL_TO: ${{ secrets.EMAIL_TO }}
+        run: python warrant_daily_report.py
+
+      - name: Upload Excel report artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: warrant-report-${{ github.run_id }}
+          path: reports/*/*.xlsx
+          retention-days: 14
