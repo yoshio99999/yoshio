@@ -68,16 +68,24 @@ MIN_REV_MOM_PCT = 15.0            # 或月增率 MoM >= 15%（搭配 YoY > 0）
 
 
 def get_base_dir() -> Path:
-    """取得基礎輸出目錄：Colab 中掛載 Google 雲端硬碟，否則存於本機 reports/。"""
+    """取得基礎輸出目錄：Colab 中優先使用/掛載 Google 雲端硬碟，失敗則自動退回暫存目錄。"""
     try:
         from google.colab import drive  # type: ignore
 
-        drive.mount("/content/drive", force_remount=False)
-        base_dir = Path("/content/drive/MyDrive/XQ_Warrant_Reports")
-        print(f"[Colab 環境] 已掛載 Google 雲端硬碟，輸出目錄：{base_dir}")
+        mydrive = Path("/content/drive/MyDrive")
+        if not mydrive.exists():
+            drive.mount("/content/drive", force_remount=False)
+        if mydrive.exists():
+            base_dir = mydrive / "XQ_Warrant_Reports"
+            print(f"[Colab 環境] 已連接 Google 雲端硬碟，輸出目錄：{base_dir}")
+        else:
+            raise RuntimeError("MyDrive 目錄未就緒")
     except ImportError:
         base_dir = Path.cwd() / "reports"
         print(f"[本機環境] 輸出目錄：{base_dir}")
+    except Exception as e:
+        base_dir = Path.cwd() / "reports"
+        print(f"[Colab 警告] 雲端硬碟掛載失敗 ({e})，改存於 Colab 暫存目錄：{base_dir}")
     base_dir.mkdir(parents=True, exist_ok=True)
     return base_dir
 
@@ -181,10 +189,23 @@ def implied_volatility(
     return 0.5 * (low + high)
 
 
-def fetch_json(url: str, params: dict | None = None) -> Any:
-    resp = requests.get(url, params=params, headers=HEADERS, timeout=30, verify=False)
-    resp.raise_for_status()
-    return resp.json()
+def fetch_json(
+    url: str, params: dict | None = None, retries: int = 3, timeout: int = 60
+) -> Any:
+    """帶自動重試與逾時保護的 JSON 下載函式（因應 Colab 跨國連線至 TWSE/TPEx）。"""
+    last_err: Exception | None = None
+    for attempt in range(1, retries + 1):
+        try:
+            resp = requests.get(
+                url, params=params, headers=HEADERS, timeout=timeout, verify=False
+            )
+            resp.raise_for_status()
+            return resp.json()
+        except Exception as e:
+            last_err = e
+            if attempt < retries:
+                time.sleep(2 * attempt)
+    raise last_err  # type: ignore[misc]
 
 
 def load_twse_data() -> tuple[str, pd.DataFrame, pd.DataFrame, pd.DataFrame]:
@@ -342,19 +363,23 @@ def load_tpex_data() -> tuple[pd.DataFrame, pd.DataFrame]:
     df_3insti = pd.DataFrame(
         fetch_json("https://www.tpex.org.tw/openapi/v1/tpex_3insti_daily_trading")
     )
-    df_otc_quotes = pd.DataFrame(
-        fetch_json("https://www.tpex.org.tw/openapi/v1/tpex_mainboard_daily_close_quotes")
-    )
-    df_otc_amt = (
-        df_otc_quotes[["SecuritiesCompanyCode", "TransactionAmount"]]
-        .drop_duplicates(subset=["SecuritiesCompanyCode"])
-        .rename(
-            columns={
-                "SecuritiesCompanyCode": "UnderlyingStockCode",
-                "TransactionAmount": "現股成交金額_otc",
-            }
+    try:
+        df_otc_quotes = pd.DataFrame(
+            fetch_json("https://www.tpex.org.tw/openapi/v1/tpex_mainboard_quotes")
         )
-    )
+        df_otc_amt = (
+            df_otc_quotes[["SecuritiesCompanyCode", "TransactionAmount"]]
+            .drop_duplicates(subset=["SecuritiesCompanyCode"])
+            .rename(
+                columns={
+                    "SecuritiesCompanyCode": "UnderlyingStockCode",
+                    "TransactionAmount": "現股成交金額_otc",
+                }
+            )
+        )
+    except Exception as e:
+        print(f"    [警告] TPEx 上櫃現股成交額下載逾時 ({e})，暫以 0 替代")
+        df_otc_amt = pd.DataFrame(columns=["UnderlyingStockCode", "現股成交金額_otc"])
 
     w = df_quts.merge(
         df_issue[
@@ -1167,6 +1192,15 @@ def main() -> None:
     }
     export_to_excel(xlsx_path, sheets)
     send_email_report(xlsx_path, trade_date_ad, df_w2s_sig, df_s2w_top, df_cal)
+
+    # 若在 Colab 環境但未成功存進 MyDrive，自動觸發瀏覽器下載 Excel
+    if "/content/drive/MyDrive" not in str(xlsx_path):
+        try:
+            from google.colab import files  # type: ignore
+
+            files.download(str(xlsx_path))
+        except Exception:
+            pass
 
     print(f"\n=== 盤後日報產出完成 ({trade_date_ad}) ===")
     print(f"Excel 總表：{xlsx_path}")
