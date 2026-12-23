@@ -190,9 +190,12 @@ def implied_volatility(
 
 
 def fetch_json(
-    url: str, params: dict | None = None, retries: int = 3, timeout: int = 60
+    url: str,
+    params: dict | None = None,
+    retries: int = 3,
+    timeout: tuple[int, int] | int = (15, 120),
 ) -> Any:
-    """帶自動重試與逾時保護的 JSON 下載函式（因應 Colab 跨國連線至 TWSE/TPEx）。"""
+    """帶自動重試與逾時保護的 JSON 下載函式（因應 Colab/GitHub 跨國連線至 TWSE/TPEx）。"""
     last_err: Exception | None = None
     for attempt in range(1, retries + 1):
         try:
@@ -204,34 +207,33 @@ def fetch_json(
         except Exception as e:
             last_err = e
             if attempt < retries:
-                time.sleep(2 * attempt)
+                time.sleep(3 * attempt)
     raise last_err  # type: ignore[misc]
 
 
 def load_twse_data() -> tuple[str, pd.DataFrame, pd.DataFrame, pd.DataFrame]:
     """
     抓取上市權證與現股資料。
+    改以盤後最快更新 (約 15:00~15:30) 的 MI_INDEX 為主，不再依賴較晚更新的 t187ap42_L。
     回傳: (交易日YYYYMMDD, 上市權證整合表, 上市現股行情表, 上市自營商避險表)
     """
-    print("1/6 下載 TWSE 上市權證 OpenAPI...")
-    df_trade = pd.DataFrame(fetch_json("https://openapi.twse.com.tw/v1/opendata/t187ap42_L"))
-    df_basic = pd.DataFrame(fetch_json("https://openapi.twse.com.tw/v1/opendata/t187ap37_L"))
-    df_issue = pd.DataFrame(fetch_json("https://openapi.twse.com.tw/v1/opendata/t187ap36_L"))
-
-    # 取得最新交易日（西元 YYYYMMDD）
-    latest_roc = str(df_trade["交易日期"].iloc[0])
-    trade_date_ad = roc_to_ad_str(latest_roc)
-    print(f"    TWSE 最新權證交易日：{trade_date_ad}")
-
-    print("2/6 下載 TWSE 每日收盤行情 (MI_INDEX) 與三大法人 (T86)...")
+    print("1/6 下載 TWSE 每日收盤行情 (MI_INDEX，含全市場現股與權證價量)...")
     mi = fetch_json(
         "https://www.twse.com.tw/rwd/zh/afterTrading/MI_INDEX",
-        params={"date": trade_date_ad, "type": "ALL", "response": "json"},
+        params={"type": "ALL", "response": "json"},
     )
+    trade_date_ad = str(mi.get("date", "")).strip()
+    if len(trade_date_ad) != 8:
+        raise RuntimeError(f"MI_INDEX 未回傳有效交易日期: {trade_date_ad}")
+    print(f"    TWSE 最新交易日：{trade_date_ad}")
+
+    print("2/6 下載 TWSE 三大法人 (T86) 與權證基本資料檔 (t187ap37_L / t187ap36_L)...")
     t86 = fetch_json(
         "https://www.twse.com.tw/rwd/zh/fund/T86",
         params={"date": trade_date_ad, "selectType": "ALLBUT0999", "response": "json"},
     )
+    df_basic = pd.DataFrame(fetch_json("https://openapi.twse.com.tw/v1/opendata/t187ap37_L"))
+    df_issue = pd.DataFrame(fetch_json("https://openapi.twse.com.tw/v1/opendata/t187ap36_L"))
 
     # 解析 MI_INDEX 每日收盤行情(全部)
     mi_table = next(
@@ -243,6 +245,7 @@ def load_twse_data() -> tuple[str, pd.DataFrame, pd.DataFrame, pd.DataFrame]:
     df_mi = pd.DataFrame(mi_table["data"], columns=mi_table["fields"])
     df_mi["權證或現股收盤價"] = df_mi["收盤價"].map(to_float)
     df_mi["成交金額_num"] = df_mi["成交金額"].map(to_float)
+    df_mi["成交張數_num"] = df_mi["成交股數"].map(to_float) / 1000.0
     df_mi["漲跌價差_num"] = df_mi["漲跌價差"].map(to_float)
     df_mi["漲跌方向"] = df_mi["漲跌(+/-)"].astype(str).apply(
         lambda x: -1.0 if "-" in x else (1.0 if "+" in x else 0.0)
@@ -291,17 +294,23 @@ def load_twse_data() -> tuple[str, pd.DataFrame, pd.DataFrame, pd.DataFrame]:
         .drop_duplicates(subset=["標的簡稱"])
     )
 
-    # 合併 TWSE 權證表：以 t187ap37_L 的「標的證券/指數」對照 MI_INDEX「標的簡稱」
-    w = df_basic.merge(df_trade[["權證代號", "成交金額", "成交張數"]], on="權證代號", how="left")
-    w = w.merge(
+    # 合併 TWSE 權證表：直接從 MI_INDEX 取得當日權證價量與買賣價
+    w = df_basic.merge(
         df_issue_map,
         left_on=["權證代號", "權證簡稱"],
         right_on=["權證代號", "名稱"],
         how="left",
     )
     w = w.merge(
-        df_mi[["證券代號", "權證或現股收盤價", "買價", "賣價"]].rename(
-            columns={"證券代號": "權證代號", "權證或現股收盤價": "權證收盤價"}
+        df_mi[
+            ["證券代號", "權證或現股收盤價", "成交金額_num", "成交張數_num", "買價", "賣價"]
+        ].rename(
+            columns={
+                "證券代號": "權證代號",
+                "權證或現股收盤價": "權證收盤價",
+                "成交金額_num": "權證成交金額",
+                "成交張數_num": "權證成交張數",
+            }
         ),
         on="權證代號",
         how="left",
@@ -341,8 +350,8 @@ def load_twse_data() -> tuple[str, pd.DataFrame, pd.DataFrame, pd.DataFrame]:
             "權證收盤價": w["權證收盤價"].fillna(0.0),
             "買價": w["買價"].fillna(0.0),
             "賣價": w["賣價"].fillna(0.0),
-            "成交金額": w["成交金額"].map(to_float),
-            "成交張數": w["成交張數"].map(to_float) / 1000.0,  # t187ap42_L 單位為股，轉張
+            "成交金額": w["權證成交金額"].fillna(0.0),
+            "成交張數": w["權證成交張數"].fillna(0.0),
             "剩餘發行張數": w["剩餘發行張數"],
             "最新履約價": w["最新履約價格(元)/履約指數"].map(to_float),
             # TWSE「每仟單位配發數量」除以 1000 即為單張(1單位)行使比例
@@ -910,10 +919,20 @@ def build_event_tracking_reports(
     today_dt = datetime.strptime(trade_date_ad, "%Y%m%d")
 
     twse_ex = fetch_json("https://openapi.twse.com.tw/v1/exchangeReport/TWT48U_ALL")
-    tpex_ex = fetch_json("https://www.tpex.org.tw/openapi/v1/tpex_exright_prepost")
     twse_agm = fetch_json("https://openapi.twse.com.tw/v1/opendata/t187ap38_L")
     twse_rev = fetch_json("https://openapi.twse.com.tw/v1/opendata/t187ap05_L")
-    tpex_rev = fetch_json("https://www.tpex.org.tw/openapi/v1/mopsfin_t187ap05_O")
+
+    try:
+        tpex_ex = fetch_json("https://www.tpex.org.tw/openapi/v1/tpex_exright_prepost")
+    except Exception as e:
+        print(f"    [警告] TPEx 除權息預告下載失敗 ({e})，略過上櫃除權息")
+        tpex_ex = []
+
+    try:
+        tpex_rev = fetch_json("https://www.tpex.org.tw/openapi/v1/mopsfin_t187ap05_O")
+    except Exception as e:
+        print(f"    [警告] TPEx 上櫃月營收下載失敗 ({e})，略過上櫃營收")
+        tpex_rev = []
 
     cal_rows: list[dict] = []
     for r in twse_ex:
@@ -1158,7 +1177,12 @@ def send_email_report(
 def main() -> None:
     base_dir = get_base_dir()
     trade_date_ad, twse_w, _, twse_dealer = load_twse_data()
-    tpex_w, tpex_dealer = load_tpex_data()
+    try:
+        tpex_w, tpex_dealer = load_tpex_data()
+    except Exception as e:
+        print(f"    [警告] TPEx 上櫃權證主檔下載失敗 ({e})，本次僅產出 TWSE 上市報表")
+        tpex_w = pd.DataFrame(columns=twse_w.columns)
+        tpex_dealer = pd.DataFrame(columns=twse_dealer.columns)
 
     df_all = pd.concat([twse_w, tpex_w], ignore_index=True)
     df_dealer = pd.concat([twse_dealer, tpex_dealer], ignore_index=True).drop_duplicates(
