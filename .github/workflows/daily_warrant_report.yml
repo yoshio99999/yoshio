@@ -1,15 +1,17 @@
-name: 台股權證盤後日報 (22:00 / 23:00)
+name: 台股權證盤後日報 (17:30 / 22:00)
 
 on:
   schedule:
-    # 台灣時間 (UTC+8) 週一至週五 22:00 與 23:00
+    # 台灣時間 (UTC+8) 週一至週五 17:30 與 22:00
+    - cron: "30 9 * * 1-5"
     - cron: "0 14 * * 1-5"
-    - cron: "0 15 * * 1-5"
   workflow_dispatch:
 
 jobs:
   run-warrant-report:
     runs-on: ubuntu-latest
+    env:
+      FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
 
     steps:
       - name: Checkout repository
