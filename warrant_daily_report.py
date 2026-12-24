@@ -1135,7 +1135,12 @@ def send_email_report(
     email_to = os.environ.get("EMAIL_TO", "").strip() or gmail_user
 
     if not gmail_user or not gmail_pass:
-        print("[Email] 未設定 GMAIL_USER / GMAIL_APP_PASSWORD，略過寄信步驟。")
+        print(
+            "[Email] 略過寄信 — 偵測狀態："
+            f"GMAIL_USER={'已設定' if gmail_user else '未設定'}, "
+            f"GMAIL_APP_PASSWORD={'已設定' if gmail_pass else '未設定'}, "
+            f"EMAIL_TO={'已設定' if os.environ.get('EMAIL_TO', '').strip() else '未設定(將預設寄給GMAIL_USER)'}"
+        )
         return
 
     msg = EmailMessage()
